@@ -1,14 +1,20 @@
 ---
-title: "Final Report"
+title: "Rao-Blackwellizing Field Goal Percentage"
 author: "Austin Huang, Anirudh Jain"
 format: pdf
 ---
 
 # Introduction
 
+Field goal percentage is one of the most important statistics in basketball and is used to measure a player's shooting skill and efficiency. However, raw field goal percentage is a blunt instrument. It collapses every shot into a binary 0 or 1 (make or miss), discarding all the rich trajectory information captured by modern tracking systems. A near-miss clipping the rim tells us far more about a player's skill than a simple binary outcome ever could. There is extremely high variance for players across games, especially for 3-point shots. 3-point FG% requires around 750 attempts before it stabilizes (Blackport, 2014), but most players never reach that threshold in a single season. Going beyond the paper, we want to explore whether conditioning on the distance to the nearest defender in addition to the three shot factors improves true shooting skill predictions.
 
+**Research Questions:** Can we estimate a player’s true shooting skill more accurately by conditioning on shot trajectory information and defender distance? Does replacing binary outcomes with shot-level probabilities reduce variance relative to raw FG%?
 
-# Background
+**Approach:** We model shot-make probabilities using ball trajectory data and aggregate probabilities to form a new shooting estimator.
+
+# Data
+
+We use 2015-16 SportVu optical tracking data on 25 games, which includes around 5.2 million moment-rows. There are 1,128 three-point shot events identified using play-by-play and "3PT" description. 502 shots are dropped due to insufficient trajectory data (noisy or truncated arc). 315 additional shots are dropped due to physically implausible geometry after factor computation. There are 265 shots with clean Bayesian factors which are used for all analyses. The authors' pipeline was R and single-game CSV. We port to Python for modern parquet format. We then run the scripts provided by the authors, which computes the three shot factors of importance in this paper: shot depth, left-right accuracy, and entry angle. These computations are done based on the X, Y, and Z positions of the ball during a shot. We also compute the distance to the nearest defender by using the player position data, computing the team of possession, and getting the distance to the nearest player on the opposing team.
 
 # Methods
 
