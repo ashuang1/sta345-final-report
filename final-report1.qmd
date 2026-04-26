@@ -1,0 +1,845 @@
+---
+title: "Rao-Blackwellizing Field Goal Percentage"
+subtitle: "Replication and Extension with Nearest Defender Distance"
+author: "Austin Huang, Anirudh Jain"
+date: "April 2026"
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    fig-pos: "H"
+    geometry: "margin=1in"
+    fontsize: 11pt
+    linestretch: 1.2
+execute:
+  warning: false
+  message: false
+  echo: false
+---
+
+```{python}
+#| label: setup
+# ── All imports, data loading, and model fitting ──────────────────────────────
+import warnings
+warnings.filterwarnings("ignore")
+import numpy as np
+import pandas as pd
+from scipy import stats
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.preprocessing import StandardScaler
+import statsmodels.api as sm
+from IPython.display import display, Markdown
+
+np.random.seed(42)
+
+BLUE  = "#4472C4"; RED = "#E8533F"; GRAY = "#888888"
+plt.rcParams.update({
+    "font.family": "serif", "font.size": 10,
+    "axes.titlesize": 11, "axes.labelsize": 10,
+    "axes.spines.top": False, "axes.spines.right": False,
+})
+
+# ── Load data ─────────────────────────────────────────────────────────────────
+df = pd.read_csv("threes_factors_4factors.csv")
+df = df.rename(columns={"left_right": "lr", "nearest_defender_dist": "ndd"})
+y  = df["made"].values
+grand_p = float(y.mean())
+
+# ── Feature matrices ──────────────────────────────────────────────────────────
+def make_X3(d):
+    dep, lr, a = d["depth"].values, d["lr"].values, d["angle"].values
+    return np.column_stack([dep, lr, a, dep**2, lr**2, a**2, dep*lr, dep*a, lr*a])
+
+def make_X4(d):
+    return np.hstack([make_X3(d), d["ndd"].values.reshape(-1,1)])
+
+FEAT3 = ["D","LR","A","D²","LR²","A²","D×LR","D×A","LR×A"]
+FEAT4 = FEAT3 + ["NDD"]
+X3_raw = make_X3(df); X4_raw = make_X4(df)
+scaler3 = StandardScaler().fit(X3_raw); scaler4 = StandardScaler().fit(X4_raw)
+X3 = scaler3.transform(X3_raw);        X4 = scaler4.transform(X4_raw)
+
+# ── 10-fold CV ────────────────────────────────────────────────────────────────
+cv     = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
+clf_kw = dict(C=1e6, max_iter=2000, random_state=42, solver="lbfgs")
+
+def cv_metrics(X, y, cv, kw):
+    probs = cross_val_predict(LogisticRegression(**kw), X, y,
+                              cv=cv, method="predict_proba")[:,1]
+    preds = (probs >= 0.5).astype(int)
+    return probs, {
+        "Brier":     float(np.mean((y - probs)**2)),
+        "Log Loss":  float(-np.mean(y*np.log(probs+1e-15) + (1-y)*np.log(1-probs+1e-15))),
+        "Misclass":  float(np.mean(preds != y)),
+    }
+
+probs3_cv, m3 = cv_metrics(X3, y, cv, clf_kw)
+probs4_cv, m4 = cv_metrics(X4, y, cv, clf_kw)
+
+gm_brier = float(np.mean((y - grand_p)**2))
+gm_ll    = float(-np.mean(y*np.log(grand_p) + (1-y)*np.log(1-grand_p)))
+
+# ── Full-data fits (for surface plot and player analysis) ─────────────────────
+clf3 = LogisticRegression(**clf_kw).fit(X3, y)
+clf4 = LogisticRegression(**clf_kw).fit(X4, y)
+df["prob3"] = clf3.predict_proba(X3)[:,1]
+df["prob4"] = clf4.predict_proba(X4)[:,1]
+df["prob3_cv"] = probs3_cv
+df["prob4_cv"] = probs4_cv
+
+# ── Statsmodels for coefficients and LRT ─────────────────────────────────────
+modA = sm.Logit(y, sm.add_constant(X3)).fit(disp=0, maxiter=300)
+modB = sm.Logit(y, sm.add_constant(X4)).fit(disp=0, maxiter=300)
+lrt_stat = 2*(modB.llf - modA.llf)
+lrt_p    = stats.chi2.sf(lrt_stat, df=1)
+ndd_coef = modB.params[-1]; ndd_p = modB.pvalues[-1]
+lrt_stat
+lrt_p
+
+# ── Player-level estimates ────────────────────────────────────────────────────
+player = df.groupby("player_id").agg(
+    n      = ("made","count"),
+    raw_fg = ("made","mean"),
+    rb3    = ("prob3_cv","mean"),
+    rb4    = ("prob4_cv","mean"),
+).reset_index()
+player["shrunk_raw"] = (3.5 + player["raw_fg"]*player["n"]) / (10 + player["n"])
+player["shrunk_rb3"] = (3.5 + player["rb3"]   *player["n"]) / (10 + player["n"])
+
+# ── NDD quartiles ─────────────────────────────────────────────────────────────
+df["ndd_q"] = pd.qcut(df["ndd"], 4,
+    labels=["Q1 (<4.6 ft)","Q2 (4.6–6 ft)","Q3 (6–9 ft)","Q4 (>9 ft)"])
+```
+
+# Introduction
+
+Field goal percentage (FG%) is one of basketball's most important statistics, yet it is a blunt instrument: it collapses every shot into a binary make-or-miss and discards the rich spatial information captured by modern optical tracking systems. A near-miss clipping the front rim at a perfect 45° entry angle and an air ball three feet wide register identically as misses, despite conveying fundamentally different information about a player's shooting skill. The variance problem is severe. Blackport (2014) estimates that 3-point FG% requires around 750 attempts before it stabilizes, but most players never reach that threshold in a single season.
+
+Daly-Grafstein and Bornn (2019) address this by proposing a Rao-Blackwellized estimator, RB-FG%, that replaces binary outcomes with shot-make probabilities conditioned on ball trajectory. Using NBA SportVU optical tracking data, they estimate three shot factors (entry angle, shot depth, and left-right accuracy) and use logistic regression to predict the probability each shot goes in. By the Rao-Blackwell theorem, averaging these predicted probabilities yields an estimator with variance no greater than raw FG%, with the largest gains at small sample sizes.
+
+**Our extension.** The paper argues (p. 94) that the three trajectory factors are *sufficient* for shot-make probability: once we know how the ball entered the basket, additional pre-shot context like nearest defender distance should not change $P(\text{make})$. We test this claim empirically by computing nearest defender distance (NDD) at the moment of release for each shot and evaluating whether adding it as a covariate to the logistic regression improves predictive performance.
+
+**Research questions:**
+
+1. Can we replicate the paper's shot factor estimates and probability model using publicly available 2015–16 SportVU data?
+2. Does adding nearest defender distance as a fourth covariate improve the logistic regression, or does it confirm the paper's theoretical sufficiency claim?
+
+# Data
+
+We use publicly available 2015–16 NBA SportVU optical tracking data, accessed via HuggingFace Datasets using the `tracking_github.py` community loader (Linou, 2016). The data provides X and Y coordinates for all 10 players and X, Y, Z ball coordinates sampled at 25 Hz. We use the "small" configuration, randomly sampling 25 games from the full season. The raw data comprises approximately 5.2 million moment-rows.
+
+**Data pipeline.** We port the original R pipeline to Python. The pipeline proceeds in four stages (full code in Appendix B):
+
+1. `build_tracking_parquet.py` — Download raw `.7z` tracking files, merge with 2015–16 play-by-play data to add event type and descriptions, store as a columnar Parquet file with all 10 player positions per moment.
+2. `compute_shot_factors.py` — Trim ball trajectories, fit OLS and Bayesian quadratic models, compute depth/left-right/angle per shot, apply a physical plausibility filter.
+3. `compute_defender_distance.py` — For each shot, compute Euclidean distance from the shooter to the nearest opposing player at the first frame where ball height exceeds 7 ft.
+4. `make_clean_shots_csv.py` — Retain only shots with complete Bayesian factors.
+
+Three-point shots are identified by the presence of "3PT" in the play-by-play description. The filtering funnel is: **1,128** three-point events identified → **626 dropped** (insufficient trajectory data or physically implausible geometry) → **265 retained** with complete Bayesian factors. All analyses use these 265 shots.
+
+```{python}
+#| label: tbl-summary
+#| tbl-cap: "Summary statistics for all four shot factors and make/miss outcome (n = 265 shots)."
+summary = df[["lr","depth","angle","ndd","made"]].describe().T[["mean","std","min","50%","max"]]
+summary.index = ["Left-Right (ft)","Depth (ft)","Entry Angle (°)","Nearest Defender (ft)","Made (0/1)"]
+summary.columns = ["Mean","SD","Min","Median","Max"]
+Markdown(summary.round(3).to_markdown())
+```
+
+Mean factor values broadly match the paper: entry angle $\approx 44.4°$ (paper: $\approx 45°$), left-right $\approx 0.10$ ft ($\approx 0$ ft), and depth $\approx 0.74$ ft ($\approx 0.92$ ft / 11 in). The overall make rate is 35.8%, consistent with the NBA average used as the shrinkage prior. The nearest defender distribution is right-skewed with a mean of 7.1 ft — most three-point shots are taken with a defender within arm's reach.
+
+# Methods
+
+## Shot Factor Estimation
+
+The SportVU system measures ball position with considerable noise, particularly in the vertical (Z) dimension. Following Daly-Grafstein and Bornn (2019), we recover three shot factors using a two-step approach.
+
+**Trajectory trimming (`trim_to_ball`).** We isolate the portion of the trajectory representing the flight of the ball: (1) normalise coordinates so the target basket is always at $(x, y) = (5.25, 25)$ ft; (2) discard frames where the ball is moving back toward the basket (distance to hoop increasing while within 5 ft); (3) keep only frames above 7 ft; (4) keep only the descending phase; (5) require at least 15 frames. Events failing any step are dropped.
+
+**Trajectory models.** We fit a quadratic polynomial to the trimmed ball trajectory:
+$$E(Z_i) = \beta_0 + \beta_1 x_i + \beta_2 y_i + \beta_3 x_i^2 + \beta_4 y_i^2 + \beta_5 x_i y_i$$
+using two methods. The *OLS* model fits by standard least squares. The *Bayesian regression* model (preferred, matching the paper) augments the data with four pseudo-observations that anchor the trajectory at the shooter's release point (height 7 ft, player's X/Y coordinates) and at the basket center (height 10 ft, coordinates $(5.25, 25)$). This is an informal empirical Bayes approach with a conjugate Normal prior for $\boldsymbol{\beta}$; after two sequential Bayesian updates the posterior mean is used as the coefficient estimate. The pseudo-observations encode the physical constraints that the ball starts near the player and ends near the hoop, reducing the influence of tracking noise.
+
+We find the X,Y location where the fitted model predicts $Z = 10$ ft (hoop height). A guided root-selection step (choosing the root closest to the trajectory's last observed position) identifies the basket-crossing point rather than the release point. From this location we compute the three shot factors geometrically:
+
+- **Shot depth** ($D$): distance of the ball past a tangent line through the front of the rim, adjusted for the shooter's perspective. Positive depth means the ball passed beyond the front rim.
+- **Left-right** ($LR$): signed horizontal deviation from the hoop center. Negative indicates left of center from the shooter's perspective.
+- **Entry angle** ($A$): angle in degrees between the hoop plane and the ball's tangent at the basket crossing. Higher angles indicate a steeper arc.
+
+Shots with any factor outside physically plausible NBA ranges ($D \in [-1.5, 3.0]$ ft, $LR \in [-1.5, 1.5]$ ft, $A \in [20°, 75°]$) are nulled and excluded from analysis.
+
+## Shot-Make Probability Model
+
+We model shot-make probability using logistic regression with the Bayesian shot factors as covariates, including all quadratic and pairwise interaction terms:
+$$P(S_i = 1) = \sigma\!\left(\begin{array}{l} \beta_0 + \beta_1 \hat{D}_i + \beta_2 \widehat{LR}_i + \beta_3 \hat{A}_i \\ + \beta_4 \hat{D}_i^2 + \beta_5 \widehat{LR}_i^2 + \beta_6 \hat{A}_i^2 \\ + \beta_7 \hat{D}_i \cdot \widehat{LR}_i + \beta_8 \hat{D}_i \cdot \hat{A}_i + \beta_9 \widehat{LR}_i \cdot \hat{A}_i \end{array}\right)$$
+where $\sigma(x) = e^x/(1+e^x)$. The quadratic terms capture the non-linear relationship between each factor and make probability (e.g., shots that are too shallow or too deep are less likely to go in). The interaction terms allow, for example, that the effect of depth depends on left-right accuracy. All features are standardized before fitting.
+
+## Rao-Blackwellized FG%
+
+Each shot $X_i$ is modeled as Bernoulli with success probability $p_i$, where $p_i \sim \text{Beta}(\theta v, (1-\theta)v)$ and $\theta$ is the player's true FG%. Under this Beta-Bernoulli model, $p_i$ is sufficient for $\theta$. The Rao-Blackwell theorem guarantees:
+$$\text{MSE}\!\left(\hat{\theta}_{\text{RB}}\right) \leq \text{MSE}\!\left(\hat{\theta}\right) \qquad \text{where} \qquad \hat{\theta} = \frac{1}{N}\sum_{i=1}^N X_i, \quad \hat{\theta}_{\text{RB}} = \frac{1}{N}\sum_{i=1}^N \hat{p}_i$$
+The RB estimator is simply the average of predicted make probabilities. This is a softer, lower-variance summary than the average of 0/1 outcomes. Because we estimate $\hat{p}_i$ rather than observe the true $p_i$, the inequality does not hold exactly; but the paper demonstrates empirically that the improvement is robust provided the probability model is reasonably accurate.
+
+To further stabilize estimates at small sample sizes, we apply empirical Bayesian shrinkage toward a Beta(3.5, 6.5) prior. This is equivalent to adding 10 pseudo-shots at the league average of 35%:
+$$\hat{\theta}_{\text{Shrunk-RB}} = \frac{3.5 + \hat{\theta}_{\text{RB}} \cdot n}{10 + n}$$
+This reduces extreme estimates for players with few shots while having minimal effect on players with large samples.
+
+## Extension: Nearest Defender Distance
+
+We define nearest defender distance (NDD) as the Euclidean distance in feet from the shooter to the nearest opposing player at the first moment-frame where ball height exceeds 7 ft. This threshold matches the `trim_to_ball` lower bound, so the defender position reflects the defensive contest at the start of the shot arc. Player team membership is determined from the `player_{i}_teamid` columns in the tracking data.
+
+The paper claims (p. 94) that $D$, $LR$, $A$ are sufficient for shot-make probability, so that conditioning additionally on NDD should not change $P(\text{make})$ given the trajectory. We test this by adding NDD as a linear predictor to the logistic regression and comparing performance via 10-fold stratified cross-validation and a likelihood ratio test ($\chi^2$ with 1 degree of freedom).
+
+# Results
+
+## Shot Factor Validation
+
+```{python}
+#| label: fig-factors
+#| fig-cap: "Distributions of all four shot factors, separated by outcome. Dashed line shows the overall mean. Made and missed distributions overlap substantially across all trajectory factors, consistent with the small sample (n = 265)."
+#| fig-width: 9
+#| fig-height: 6.5
+
+factors_info = [
+    ("lr",    "Left-Right Accuracy (ft)",     (-1.5, 1.5), 20),
+    ("depth", "Shot Depth (ft)",              (-0.5, 3.0), 20),
+    ("angle", "Entry Angle (degrees)",        (20,   75),  20),
+    ("ndd",   "Nearest Defender Dist. (ft)",  (0,    27),  20),
+]
+fig, axes = plt.subplots(2, 2, figsize=(9, 6.5))
+for ax, (col, xlabel, xlim, bins) in zip(axes.flat, factors_info):
+    kw = dict(bins=bins, density=True, alpha=0.65, range=xlim,
+              edgecolor="white", linewidth=0.4)
+    ax.hist(df.loc[df["made"]==0, col], color=BLUE,
+            label=f"Missed (n={int((df['made']==0).sum())})", **kw)
+    ax.hist(df.loc[df["made"]==1, col], color=RED,
+            label=f"Made (n={int((df['made']==1).sum())})",   **kw)
+    ax.axvline(df[col].mean(), color="black", linestyle="--", linewidth=1.4,
+               label=f"Mean = {df[col].mean():.2f}")
+    ax.set_xlabel(xlabel); ax.set_ylabel("Density")
+    ax.set_xlim(xlim); ax.legend(fontsize=8); ax.grid(axis="y", alpha=0.3)
+plt.suptitle("Distribution of Shot Factors (265 three-point shots, 2015–16)",
+             fontsize=12, y=1.01)
+plt.tight_layout()
+plt.show()
+```
+
+Figure @fig-factors shows the distributions of all four factors across 265 shots. The Bayesian trajectory model produces estimates consistent with the paper: mean entry angle 44.4° (paper: ~45°), mean depth 0.74 ft (~11 in; paper: ~0.92 ft), and mean left-right deviation 0.10 ft (~0 ft). Our depth estimates are slightly shallower, which we attribute to the smaller and potentially different sample of games. The NDD distribution is right-skewed with a median of 6 ft, reflecting that most three-point shots face at least some defensive contest.
+
+## Predicted Make Probability Surface
+
+```{python}
+#| label: fig-surface
+#| fig-cap: "Predicted make probability as a function of shot depth and left-right accuracy, with entry angle fixed at the sample median of 45°. The star marks the hoop center at depth 0.75 ft, LR = 0 ft. Probability is highest near the hoop center and decreases symmetrically in all directions."
+#| fig-width: 6.5
+#| fig-height: 5.5
+
+angle_med = float(df["angle"].median())
+d_grid  = np.linspace(-0.5, 2.5, 120)
+lr_grid = np.linspace(-1.5, 1.5, 120)
+D_g, LR_g = np.meshgrid(d_grid, lr_grid)
+A_g = np.full_like(D_g, angle_med)
+grid_raw = np.column_stack([
+    D_g.ravel(), LR_g.ravel(), A_g.ravel(),
+    D_g.ravel()**2, LR_g.ravel()**2, A_g.ravel()**2,
+    D_g.ravel()*LR_g.ravel(), D_g.ravel()*A_g.ravel(), LR_g.ravel()*A_g.ravel()
+])
+P_grid = clf3.predict_proba(scaler3.transform(grid_raw))[:,1].reshape(D_g.shape)
+
+fig, ax = plt.subplots(figsize=(6.5, 5.5))
+cf = ax.contourf(LR_g, D_g, P_grid, levels=25, cmap="RdYlGn", vmin=0.15, vmax=0.65)
+plt.colorbar(cf, ax=ax, label="P(make | trajectory)")
+ct = ax.contour(LR_g, D_g, P_grid,
+                levels=[0.28, 0.35, 0.42, 0.48],
+                colors="white", linewidths=0.9, linestyles="--", alpha=0.8)
+ax.clabel(ct, fmt="%.2f", fontsize=8, colors="white")
+ax.plot(0, 0.75, "w*", markersize=16, zorder=5,
+        label=f"Hoop center (depth=9\", LR=0)")
+ax.set_xlabel("Left-Right Accuracy (ft)")
+ax.set_ylabel("Shot Depth (ft)")
+ax.set_title(f"Predicted Make Probability (angle = {angle_med:.0f}°, 3-factor model)")
+ax.legend(loc="upper right", fontsize=9)
+ax.grid(alpha=0.15, color="white")
+plt.tight_layout(); plt.show()
+```
+
+Figure @fig-surface shows the 3-factor logistic regression's predicted make probability as a function of depth and left-right accuracy at the median entry angle of 45°. The model recovers the expected shot geometry: make probability peaks near the hoop center (LR $\approx$ 0, depth $\approx$ 0.75 ft) and decreases smoothly outward. The elliptical contours indicate depth has a larger influence than left-right accuracy, and a slight left-skew in the contours reflects the right-heavy distribution of left-right values in the data. The maximum predicted probability of ~0.48 is somewhat lower than the paper's results, consistent with the greater noise in estimates from our smaller training set.
+
+## Nearest Defender Distance Analysis
+
+```{python}
+
+```
+
+
+```{python}
+#| label: fig-ndd
+#| fig-cap: "Four perspectives on nearest defender distance. Top left: observed make rate by NDD bin (circle area proportional to shot count), with the overall make rate shown as a dashed line. Top right: NDD vs. shot depth, colored by outcome. Bottom left: NDD vs. shot entry angle, colored by outcome. Bottom right: residuals from the 3-factor model plotted against NDD, with a fitted regression line. The near-zero slope confirms NDD explains no residual variation once trajectory is controlled for."
+#| fig-width: 12
+#| fig-height: 10
+#| #| out-width: 100%
+
+fig, axes = plt.subplots(2, 2, figsize=(12, 8), dpi=300)
+
+# flatten axes for easy indexing
+axes = axes.flatten()
+
+# -------------------------
+# Panel 1: binned make rate
+# -------------------------
+ax = axes[0]
+bins_ndd = np.linspace(0, 26, 9)
+df["ndd_bin"] = pd.cut(df["ndd"], bins=bins_ndd)
+
+bs = df.groupby("ndd_bin", observed=True)["made"].agg(["mean","count"]).reset_index()
+bm = [(iv.left + iv.right)/2 for iv in bs["ndd_bin"]]
+
+ax.scatter(bm, bs["mean"], s=bs["count"]*7, color=BLUE,
+           edgecolors="k", linewidths=0.5, zorder=3)
+ax.plot(bm, bs["mean"], color=BLUE, alpha=0.45, linewidth=1)
+
+ax.axhline(grand_p, color=GRAY, linestyle="--", linewidth=1.2,
+           label=f"Overall mean ({grand_p:.3f})")
+
+r_unc, p_unc = stats.pointbiserialr(df["ndd"], df["made"])
+
+ax.set_xlabel("Nearest Defender Distance (ft)")
+ax.set_ylabel("Observed Make Rate")
+ax.set_title(f"NDD vs Make Rate\n(r = {r_unc:+.3f}, p = {p_unc:.3f})")
+ax.legend(fontsize=8.5)
+ax.set_ylim(0, 0.85)
+ax.grid(alpha=0.3)
+
+# -------------------------
+# Panel 2: NDD vs depth
+# -------------------------
+ax = axes[1]
+
+ax.scatter(df["ndd"], df["depth"],
+           c=df["made"], cmap="RdYlGn",
+           alpha=0.6, s=25, edgecolors="none")
+
+r_d, p_d = stats.pearsonr(df["ndd"], df["depth"])
+
+mask = df["ndd"].notna() & df["depth"].notna()
+x = df.loc[mask, "ndd"]
+y = df.loc[mask, "depth"]
+
+m, b = np.polyfit(x, y, 1)
+x_sorted = np.sort(x)
+
+ax.plot(x_sorted, m*x_sorted + b, linewidth=2)
+
+ax.set_xlabel("Nearest Defender Distance (ft)")
+ax.set_ylabel("Shot Depth (ft)")
+ax.set_title(f"NDD vs Shot Depth\n(r = {r_d:+.3f}, p = {p_d:.3f})")
+
+made_p  = mpatches.Patch(color=plt.cm.RdYlGn(0.9), label="Made")
+miss_p  = mpatches.Patch(color=plt.cm.RdYlGn(0.1), label="Missed")
+
+ax.legend(handles=[made_p, miss_p], fontsize=8.5)
+ax.grid(alpha=0.3)
+
+# -------------------------
+# Panel 3: NDD vs angle (NEW)
+# -------------------------
+ax = axes[2]
+
+ax.scatter(df["ndd"], df["angle"],
+           c=df["made"], cmap="RdYlGn",
+           alpha=0.6, s=25, edgecolors="none")
+
+r_a, p_a = stats.pearsonr(df["ndd"], df["angle"])
+
+# trend line
+mask = df["ndd"].notna() & df["angle"].notna()
+x = df.loc[mask, "ndd"]
+y = df.loc[mask, "angle"]
+
+m, b = np.polyfit(x, y, 1)
+x_sorted = np.sort(x)
+
+ax.plot(x_sorted, m*x_sorted + b, linewidth=2)
+
+ax.set_xlabel("Nearest Defender Distance (ft)")
+ax.set_ylabel("Shot Angle (deg)")
+ax.set_title(f"NDD vs Shot Angle\n(r = {r_a:+.3f}, p = {p_a:.3f})")
+
+ax.legend(handles=[made_p, miss_p], fontsize=8.5)
+ax.grid(alpha=0.3)
+
+# -------------------------
+# Panel 4: residuals vs NDD
+# -------------------------
+ax = axes[3]
+
+resid = df["made"].values - probs3_cv
+
+ax.scatter(df["ndd"], resid,
+           alpha=0.5, s=22,
+           color=BLUE, edgecolors="none")
+
+m_r, b_r, r_r, p_r, _ = stats.linregress(df["ndd"], resid)
+
+xl = np.array([df["ndd"].min(), df["ndd"].max()])
+ax.plot(xl, m_r*xl + b_r, color=RED, linewidth=2,
+        label=f"slope = {m_r:+.4f}\np = {p_r:.3f}")
+
+ax.axhline(0, color=GRAY, linestyle="--", linewidth=1)
+
+ax.set_xlabel("Nearest Defender Distance (ft)")
+ax.set_ylabel("Residual  (made - p̂₃)")
+ax.set_title("NDD vs 3-Factor Model Residual")
+
+ax.legend(fontsize=8.5)
+ax.grid(alpha=0.3)
+
+# -------------------------
+plt.tight_layout()
+plt.show()
+```
+
+Figure @fig-ndd investigates NDD from four angles.
+
+**Unconditional relationship.** The top left panel shows observed make rate by NDD bin. Wide-open shots (NDD > 9 ft) have a higher make rate (42.4%) than contested shots in Q1–Q3 (~33–34%), consistent with the intuition that open looks are easier. However, the correlation is weak and not statistically significant (r = +0.065, p = 0.295).
+
+**Correlation with trajectory - depth.** The top right panel reveals that NDD is negatively correlated with shot depth (r = −0.133, p = 0.030). 
+
+**Correlation with trajectory - angle.** More interestingly, the bottom left shows NDD is significantly negatively correlated with entry angle (r = −0.225, p < 0.001): contested shots tend to have steeper arcs. This is consistent with shooters instinctively releasing with a higher arc to clear outstretched hands. The implication is that defender pressure *encodes itself into the ball's trajectory*, which is exactly the mechanism the paper's sufficiency argument relies on.
+
+**Residual relationship.** The bottom right panel plots the residual from the 3-factor model ($\text{made} - \hat{p}_{\text{3-factor}}$) against NDD. The regression slope is essentially zero (slope = 0.0062, p = 0.420), confirming that NDD explains no remaining variation once the three trajectory factors are controlled for.
+
+## Model Comparison
+
+```{python}
+#| label: tbl-model
+#| tbl-cap: "Cross-validated model performance (10-fold stratified CV, n = 265). Grand mean uses the league-wide make rate (0.358) as the prediction for every shot."
+perf = pd.DataFrame({
+    "Grand Mean":          {"Brier": gm_brier,     "Log Loss": gm_ll,         "Misclass": float("nan")},
+    "3-Factor (paper)":    {"Brier": m3["Brier"],  "Log Loss": m3["Log Loss"], "Misclass": m3["Misclass"]},
+    "4-Factor (+NDD)":     {"Brier": m4["Brier"],  "Log Loss": m4["Log Loss"], "Misclass": m4["Misclass"]},
+}).T.reset_index().rename(columns={"index":"Model"})
+perf["Brier"]    = perf["Brier"].round(4)
+perf["Log Loss"] = perf["Log Loss"].round(4)
+perf["Misclass"] = perf["Misclass"].apply(lambda x: f"{x:.4f}" if not np.isnan(x) else "—")
+Markdown(perf.to_markdown(index=False))
+```
+
+```{python}
+#| label: fig-models
+#| fig-cap: "Cross-validated model performance. Lower values are better. The 3-factor model marginally improves on the grand mean in Brier score. Adding NDD as a fourth predictor does not improve performance. Both Brier and log loss worsen slightly, and misclassification is identical."
+#| fig-width: 10
+#| fig-height: 4.2
+
+fig, axes = plt.subplots(1, 3, figsize=(10, 4.2))
+labels = ["Grand\nMean", "3-Factor\n(paper)", "4-Factor\n(+NDD)"]
+bar_c  = [GRAY, BLUE, RED]
+x      = np.arange(3)
+
+for ax, vals, title, ylab in [
+    (axes[0], [gm_brier,    m3["Brier"],    m4["Brier"]],
+              "Brier Score\n(lower = better)",    "Brier Score"),
+    (axes[1], [gm_ll,       m3["Log Loss"], m4["Log Loss"]],
+              "Log Loss\n(lower = better)",       "Log Loss"),
+    (axes[2], [np.nan,      m3["Misclass"], m4["Misclass"]],
+              "Misclassification Rate\n(lower = better)", "Misclassification"),
+]:
+    plot_vals = [v if not np.isnan(v) else 0 for v in vals]
+    bars = ax.bar(x, plot_vals, color=bar_c, edgecolor="white", width=0.55)
+    for bar, val in zip(bars, vals):
+        if not np.isnan(val):
+            ax.text(bar.get_x()+bar.get_width()/2,
+                    bar.get_height() + max(plot_vals)*0.012,
+                    f"{val:.4f}", ha="center", va="bottom", fontsize=8.5)
+    ax.set_xticks(x); ax.set_xticklabels(labels, fontsize=9)
+    ax.set_title(title); ax.set_ylabel(ylab)
+    valid = [v for v in vals if not np.isnan(v)]
+    ax.set_ylim(0, max(valid)*1.18); ax.grid(axis="y", alpha=0.3)
+
+plt.suptitle("Cross-Validated Model Performance (10-Fold, n = 265)",
+             fontsize=12, y=1.02)
+plt.tight_layout(); plt.show()
+```
+
+Table @tbl-model and Figure @fig-models compare model performance under 10-fold stratified cross-validation. The 3-factor Bayesian model improves on the grand mean baseline in Brier score (0.2264 vs. 0.2300), confirming the paper's core finding that trajectory information is informative. Adding NDD as a fourth predictor **does not improve performance**: the Brier score worsens slightly (+0.0007), log loss worsens, and misclassification rate is unchanged. The likelihood ratio test confirms this formally: LRT statistic = 0.9134, p = 0.3392. The NDD coefficient in the 4-factor model is 0.1360 (standardized) with p = 0.3390 — not statistically significant.
+
+These results directly validate the paper's theoretical claim. The mechanism is clear from Figure @fig-ndd: defensive pressure encodes into the ball's trajectory via entry angle (contested shots → steeper arc), so once trajectory is controlled for, NDD carries no additional information about make probability.
+
+We note that our improvement over the grand mean is smaller than the paper reports (ΔBrier $\approx$ 0.0036 vs. the paper's $\approx$ 0.068). This is expected: the paper trains on ~47,631 shots from a separate season and evaluates out-of-sample, while we use 10-fold CV on 265 shots. Our logistic regression coefficients have large standard errors as a result (see Appendix A, Table of Coefficients), and the model cannot learn the shot geometry as precisely from 265 shots as from nearly 50,000.
+
+## Player-Level RB-FG%
+
+```{python}
+#| label: tbl-variance
+#| tbl-cap: "Variance of player-level shooting estimates (119 players). The extreme variance reduction for raw FG% reflects that most players have only 1–2 shots, so raw FG% is mostly 0 or 1. RB-FG% and Shrunk RB-FG% replace these binary extremes with probability-based estimates."
+var_table = pd.DataFrame({
+    "Estimator": ["Raw FG%", "RB-FG% (3-factor, CV)", "Shrunk RB-FG%"],
+    "Variance":  [player["raw_fg"].var(),
+                  player["rb3"].var(),
+                  player["shrunk_rb3"].var()],
+    "% Reduction vs Raw": [0.0,
+                           100*(1 - player["rb3"].var()   / player["raw_fg"].var()),
+                           100*(1 - player["shrunk_rb3"].var() / player["raw_fg"].var())],
+})
+var_table["Variance"]           = var_table["Variance"].round(4)
+var_table["% Reduction vs Raw"] = var_table["% Reduction vs Raw"].apply(
+    lambda x: f"{x:.1f}%" if x > 0 else "—")
+Markdown(var_table.to_markdown(index=False))
+```
+
+```{python}
+#| label: fig-players
+#| fig-cap: "Player-level shooting estimates for 119 players (bubble size proportional to shots taken). Left: RB-FG% vs raw FG%. Raw FG% is mostly 0 or 1 for players with 1–2 shots; RB-FG% compresses these to informative probability-based estimates near the center. Right: Shrunk RB-FG% further pulls all estimates toward the 35% prior, most strongly for players with few shots. Dashed line is y = x; dotted lines mark the league average."
+#| fig-width: 11
+#| fig-height: 5.2
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 5.2))
+for ax, (rb_col, ylab) in zip(axes, [
+    ("rb3",       "RB-FG%  (CV-based)"),
+    ("shrunk_rb3","Shrunk RB-FG%  (CV-based)"),
+]):
+    sc = ax.scatter(player["raw_fg"], player[rb_col],
+                    s=player["n"]*12 + 15,
+                    c=player["n"], cmap="viridis",
+                    edgecolors="k", linewidths=0.4, alpha=0.78, zorder=3)
+    lo = min(player["raw_fg"].min(), player[rb_col].min()) - 0.07
+    hi = max(player["raw_fg"].max(), player[rb_col].max()) + 0.07
+    ax.plot([lo,hi], [lo,hi], "k--", linewidth=1.1, alpha=0.45, label="y = x")
+    ax.axhline(grand_p, color=GRAY, linestyle=":", linewidth=1, alpha=0.7)
+    ax.axvline(grand_p, color=GRAY, linestyle=":", linewidth=1, alpha=0.7,
+               label=f"League avg ({grand_p:.3f})")
+    ax.set_xlabel("Raw FG%"); ax.set_ylabel(ylab)
+    ax.set_title(f"Raw FG% vs {ylab}\n({len(player)} players, bubble ∝ shots taken)")
+    ax.legend(fontsize=9); ax.grid(alpha=0.3)
+    plt.colorbar(sc, ax=ax, label="Shots taken", shrink=0.85)
+plt.tight_layout(); plt.show()
+```
+
+Figure @fig-players and Table @tbl-variance show player-level estimates. The most striking feature of the left panel is that raw FG% is almost entirely 0 or 1: with 119 players and only 265 shots, the median player has just 2 shots. RB-FG% compresses these binary extremes to probability-based estimates between ~0.2 and ~0.5, which are far more informative about true shooting skill. The shrinkage estimator (right panel) further pulls every estimate toward the 35% prior, most aggressively for the many single-shot players.
+
+The variance reduction quantifies this: raw FG% variance across players is 0.1508, compared to 0.0102 for RB-FG% (93% reduction) and 0.0002 for Shrunk RB-FG% (99.9% reduction). These extreme numbers reflect the sparsity of our 25-game sample; the paper's analysis with hundreds of shots per player would show more moderate reductions. Nevertheless, the direction and logic are exactly as the paper describes: conditioning on trajectory converts noisy binary outcomes into smooth probability estimates, and shrinkage further stabilizes those estimates using the distribution of true shooting ability across the league.
+
+# Conclusion
+
+We replicate the core pipeline and findings of Daly-Grafstein and Bornn (2019) using publicly available 2015–16 NBA SportVU data, implementing the full data pipeline in Python from raw `.7z` tracking files to final cleaned CSV. Our extension tests whether nearest defender distance provides additional predictive value for shot-make probability beyond the three trajectory factors.
+
+**Key findings:**
+
+1. *Replication succeeds.* Our Bayesian trajectory model produces shot factor estimates consistent with the paper (mean angle ~44°, mean depth ~0.74 ft, near-zero LR). The 3-factor logistic model improves on the grand mean baseline in Brier score (0.2264 vs. 0.2300), confirming that trajectory information is informative for shot-make probability.
+
+2. *NDD does not improve the model.* Adding nearest defender distance yields no statistically significant improvement (LRT p = 0.339, ΔBrier = +0.0007). This empirically validates the paper's claim that the three trajectory factors are sufficient for shot-make probability.
+
+3. *Defender pressure encodes into trajectory.* NDD is significantly negatively correlated with entry angle (r = −0.225, p < 0.001): contested shots produce higher-arc releases. The mechanism is thus: defender pressure → steeper trajectory → trajectory factors capture the effect → NDD adds nothing conditional on trajectory.
+
+4. *Variance reduction is substantial.* Even with 265 shots, RB-FG% reduces cross-player FG% variance by 93%, and Shrunk RB-FG% reduces it by 99.9%, illustrating the estimator's particular value at very small sample sizes.
+
+**Limitations.** Our analysis is constrained by the 25-game sample (265 shots vs. ~47,631 in the paper), preventing an out-of-season train/test split. Standard errors on logistic coefficients are correspondingly large, and our Brier improvement is an order of magnitude smaller than the paper's. The NDD null result may partially reflect limited statistical power. Future work could examine whether more expressive defensive features (e.g., defender proximity over the full shot clock) provide incremental value.
+
+\newpage
+
+# Appendix A: Analysis Code
+
+The following code performs all analyses in this report, starting from the pre-cleaned `threes_factors_4factors.csv` file.
+
+```{python}
+#| echo: true
+#| eval: false
+#| label: appendix-analysis
+# ──────────────────────────────────────────────────────────────────────────────
+# report_analysis.py  — full analysis for the Rao-Blackwellizing FG% report
+# Reads:  threes_factors_4factors.csv
+# Writes: figures/ directory with 5 figures
+# ──────────────────────────────────────────────────────────────────────────────
+import warnings; warnings.filterwarnings("ignore")
+import os, numpy as np, pandas as pd
+from scipy import stats
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.preprocessing import StandardScaler
+import statsmodels.api as sm
+from IPython.display import display, Markdown
+
+np.random.seed(42)
+os.makedirs("figures", exist_ok=True)
+
+# ── Load data ─────────────────────────────────────────────────────────────────
+df = pd.read_csv("threes_factors_4factors.csv")
+df = df.rename(columns={"left_right": "lr", "nearest_defender_dist": "ndd"})
+y  = df["made"].values
+grand_p = float(y.mean())   # 0.358
+
+# ── Feature matrices (3-factor and 4-factor) ──────────────────────────────────
+def make_X3(d):
+    dep, lr, a = d["depth"].values, d["lr"].values, d["angle"].values
+    return np.column_stack([dep, lr, a, dep**2, lr**2, a**2, dep*lr, dep*a, lr*a])
+
+def make_X4(d):
+    return np.hstack([make_X3(d), d["ndd"].values.reshape(-1,1)])
+
+X3_raw = make_X3(df); X4_raw = make_X4(df)
+scaler3 = StandardScaler().fit(X3_raw)
+scaler4 = StandardScaler().fit(X4_raw)
+X3 = scaler3.transform(X3_raw)
+X4 = scaler4.transform(X4_raw)
+
+# ── 10-fold stratified cross-validation ──────────────────────────────────────
+cv     = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
+clf_kw = dict(C=1e6, max_iter=2000, random_state=42, solver="lbfgs")
+
+def cv_metrics(X, y, cv, kw):
+    probs = cross_val_predict(LogisticRegression(**kw), X, y,
+                              cv=cv, method="predict_proba")[:,1]
+    preds = (probs >= 0.5).astype(int)
+    return probs, {
+        "Brier":    float(np.mean((y - probs)**2)),
+        "Log Loss": float(-np.mean(y*np.log(probs+1e-15)+(1-y)*np.log(1-probs+1e-15))),
+        "Misclass": float(np.mean(preds != y)),
+    }
+
+probs3_cv, m3 = cv_metrics(X3, y, cv, clf_kw)
+probs4_cv, m4 = cv_metrics(X4, y, cv, clf_kw)
+gm_brier = float(np.mean((y - grand_p)**2))
+gm_ll    = float(-np.mean(y*np.log(grand_p) + (1-y)*np.log(1-grand_p)))
+
+# ── Full-data logistic fits (for probability surface and player estimates) ────
+clf3 = LogisticRegression(**clf_kw).fit(X3, y)
+clf4 = LogisticRegression(**clf_kw).fit(X4, y)
+
+# ── Statsmodels for coefficients and likelihood ratio test ────────────────────
+modA = sm.Logit(y, sm.add_constant(X3)).fit(disp=0, maxiter=300)
+modB = sm.Logit(y, sm.add_constant(X4)).fit(disp=0, maxiter=300)
+lrt_stat = 2*(modB.llf - modA.llf)
+lrt_p    = stats.chi2.sf(lrt_stat, df=1)
+print(f"LRT stat = {lrt_stat:.4f},  p = {lrt_p:.4f}")
+print(f"NDD coeff (std.) = {modB.params[-1]:+.4f},  p = {modB.pvalues[-1]:.4f}")
+
+# Print coefficient table
+FEAT4 = ["D","LR","A","D²","LR²","A²","D×LR","D×A","LR×A","NDD"]
+coef_B = pd.DataFrame({
+    "Feature": ["Intercept"] + FEAT4,
+    "Coeff":   modB.params.round(4),
+    "SE":      modB.bse.round(4),
+    "p-value": modB.pvalues.round(4),
+})
+print(coef_B.to_string(index=False))
+
+# ── Player-level RB-FG% with shrinkage ───────────────────────────────────────
+df["prob3_cv"] = probs3_cv
+df["prob4_cv"] = probs4_cv
+player = df.groupby("player_id").agg(
+    n      = ("made","count"),
+    raw_fg = ("made","mean"),
+    rb3    = ("prob3_cv","mean"),
+    rb4    = ("prob4_cv","mean"),
+).reset_index()
+# Beta(3.5, 6.5) shrinkage: adds 10 pseudo-shots at 35%
+# θ_shrunk = (3.5 + θ̂ * n) / (10 + n)
+player["shrunk_raw"] = (3.5 + player["raw_fg"]*player["n"]) / (10 + player["n"])
+player["shrunk_rb3"] = (3.5 + player["rb3"]   *player["n"]) / (10 + player["n"])
+
+print("\nVariance comparison:")
+print(f"  Var(raw FG%):       {player['raw_fg'].var():.4f}")
+print(f"  Var(RB-FG%):        {player['rb3'].var():.4f}")
+print(f"  Var(Shrunk RB-FG%): {player['shrunk_rb3'].var():.4f}")
+```
+
+\newpage
+
+# Appendix B: Data Pipeline Code
+
+The following scripts build the dataset from raw tracking data. **These are slow to run** (30–60 minutes total due to large file downloads). The final output `threes_factors_4factors.csv` is included with this submission.
+
+## Logistic Regression Coefficient Table
+
+```{python}
+#| label: tbl-coefs
+#| tbl-cap: "Logistic regression coefficients for the 4-factor model (standardised features). Only D² and LR² are statistically significant at the 0.05 level. The NDD coefficient is small and not significant (p = 0.339), confirming that defender distance adds no predictive value once trajectory is controlled for."
+#| echo: true
+FEAT4_labels = ["Intercept","D","LR","A","D²","LR²","A²","D×LR","D×A","LR×A","NDD"]
+coef_tbl = pd.DataFrame({
+    "Feature": FEAT4_labels,
+    "Coeff":   modB.params.round(3),
+    "SE":      modB.bse.round(3),
+    "p-value": modB.pvalues.round(3),
+})
+coef_tbl["Sig."] = coef_tbl["p-value"].apply(
+    lambda p: "***" if p<0.001 else ("**" if p<0.01 else ("*" if p<0.05 else "")))
+Markdown(coef_tbl.to_markdown(index=False))
+```
+
+## `build_tracking_parquet.py`
+
+```{python}
+#| echo: true
+#| eval: false
+# build_tracking_parquet.py
+# Downloads 25 SportVU games via HuggingFace, merges with play-by-play,
+# and saves moment-level data as nba_tracking_small_v2.parquet
+# (62 columns: gameid, event_id, event_type, primary_player_id,
+#  desc_home, desc_away, quarter, game_clock, shot_clock,
+#  ball_x/y/z, player_{0..9}_teamid/id/x/y/z)
+
+from datasets import load_dataset
+import pandas as pd, pyarrow as pa, pyarrow.parquet as pq, os
+
+ds = load_dataset("tracking_github.py", "small", trust_remote_code=True)
+
+schema = pa.schema([
+    ("gameid", pa.string()), ("event_id", pa.string()),
+    ("event_type", pa.int64()), ("primary_player_id", pa.float64()),
+    ("desc_home", pa.string()), ("desc_away", pa.string()),
+    ("quarter", pa.int64()), ("game_clock", pa.float64()),
+    ("shot_clock", pa.float64()),
+    ("ball_x", pa.float64()), ("ball_y", pa.float64()), ("ball_z", pa.float64()),
+] + [(f"player_{i}_{f}", pa.float64())
+     for i in range(10) for f in ("teamid","id","x","y","z")])
+
+writer = pq.ParquetWriter("nba_tracking_small_v2.parquet", schema)
+for event_idx, row in enumerate(ds["train"]):
+    batch = []
+    for m in row["moments"]:
+        entry = {
+            "gameid": row["gameid"],
+            "event_id": str(row["event_info"]["id"]),
+            "event_type": int(row["event_info"]["type"] or -1),
+            "primary_player_id": float(row["primary_info"]["player_id"] or 0),
+            "desc_home": row["event_info"]["desc_home"] or "",
+            "desc_away": row["event_info"]["desc_away"] or "",
+            "quarter": int(m["quarter"]),
+            "game_clock": float(m["game_clock"]),
+            "shot_clock": float(m["shot_clock"]) if m["shot_clock"] else None,
+            "ball_x": float(m["ball_coordinates"]["x"]),
+            "ball_y": float(m["ball_coordinates"]["y"]),
+            "ball_z": float(m["ball_coordinates"]["z"]),
+        }
+        for i in range(10):
+            for f in ("teamid","id","x","y","z"):
+                entry[f"player_{i}_{f}"] = None
+        for i, p in enumerate(m["player_coordinates"][:10]):
+            for f in ("teamid","id","x","y","z"):
+                entry[f"player_{i}_{f}"] = float(p[f])
+        batch.append(entry)
+    if batch:
+        writer.write_table(pa.Table.from_pandas(
+            pd.DataFrame(batch), schema=schema, preserve_index=False))
+writer.close()
+```
+
+## `compute_shot_factors.py` (excerpt)
+
+```{python}
+#| echo: true
+#| eval: false
+# compute_shot_factors.py  (key functions — see full file for complete pipeline)
+# nba_tracking_small_v2.parquet → threes_factors.csv
+import numpy as np, pandas as pd
+from numpy.linalg import solve
+
+HOOP_X, HOOP_Y, HOOP_H = 5.25, 25.0, 10.0
+
+def trim_to_ball(bx, by, bz):
+    """Isolate the shot arc from noisy ball tracking data."""
+    x, y, z = bx.copy(), by.copy(), bz.copy()
+    if x[0] > 50: x = 94 - x
+    if y[0] > 25: y = 50 - y
+    z_diff  = np.concatenate([[0], np.diff(z)])
+    dist    = (x-HOOP_X)**2 + (y-HOOP_Y)**2 + (z-HOOP_H)**2
+    dist_diff = np.concatenate([[0], np.diff(dist)])
+    if dist_diff.max() <= 0: return None
+    cut = np.where((dist_diff > 0) & (dist < 5))[0]
+    if len(cut) == 0: return None
+    x, y, z = x[:cut.min()], y[:cut.min()], z[:cut.min()]
+    z_diff   = z_diff[:cut.min()]
+    mask     = z > 7
+    x, y, z, z_diff = x[mask], y[mask], z[mask], z_diff[mask]
+    if len(z) == 0: return None
+    cut2 = np.where(z_diff < 0)[0]
+    if len(cut2) == 0: return None
+    x, y, z = x[:cut2.max()+1], y[:cut2.max()+1], z[:cut2.max()+1]
+    if len(x) < 15: return None
+    return x, y, z
+
+def bayesian_trajectory_model(x, y, z, player_x, player_y):
+    """Fit a Bayesian quadratic trajectory with pseudo-data priors."""
+    u0 = np.zeros(5); Lambda0 = np.eye(5) * 0.05
+    X_pseudo = np.array([
+        [1, player_y, player_x, player_y**2, player_x**2],
+        [1, player_y, player_x, player_y**2, player_x**2],
+        [1, 25.0,     5.25,     625.0,        27.5625    ],
+        [1, 25.0,     5.25,     625.0,        27.5625    ],
+    ])
+    y_pseudo = np.array([7.0, 7.0, 10.0, 10.0])
+    Lambda1 = X_pseudo.T @ X_pseudo + Lambda0
+    u1 = solve(Lambda1, Lambda0 @ u0 + X_pseudo.T @ y_pseudo)
+    X  = np.column_stack([np.ones(len(z)), y, x, y**2, x**2])
+    Lambda2 = X.T @ X + Lambda1
+    u2 = solve(Lambda2, Lambda1 @ u1 + X.T @ z)
+    # ... (quadratic solve and geometry continue in full file)
+    return u2  # posterior mean of beta
+```
+
+## `compute_defender_distance.py`
+
+```{python}
+#| echo: true
+#| eval: false
+# compute_defender_distance.py
+# nba_tracking_small_v2.parquet + threes_factors_clean.csv
+# → threes_factors_4factors.csv
+
+import numpy as np, pandas as pd
+
+N_PLAYERS = 10
+clean = pd.read_csv("threes_factors_clean.csv")
+clean["_key"] = (clean["game_id"].astype(str).str.zfill(10)
+                 + "_" + clean["event_id"].astype(str))
+
+cols_needed = (["gameid","event_id","primary_player_id","ball_z"]
+    + [f"player_{i}_{f}" for i in range(N_PLAYERS) for f in ("id","teamid","x","y")])
+df = pd.read_parquet("nba_tracking_small_v2.parquet", columns=cols_needed)
+df["_key"] = df["gameid"] + "_" + df["event_id"].astype(str)
+df = df[df["_key"].isin(set(clean["_key"]))].copy()
+event_groups = {k: g for k, g in df.groupby("_key")}
+
+def nearest_defender_dist(event_df, shooter_id):
+    """Euclidean distance to nearest opponent at first frame with ball_z > 7."""
+    release = event_df[event_df["ball_z"] > 7]
+    if release.empty: return np.nan
+    frame = release.iloc[0]
+    sx = sy = team = None
+    for i in range(N_PLAYERS):
+        pid = frame[f"player_{i}_id"]
+        if pd.isna(pid): continue
+        if float(pid) == shooter_id:
+            sx, sy, team = frame[f"player_{i}_x"], frame[f"player_{i}_y"], frame[f"player_{i}_teamid"]
+            break
+    if sx is None or pd.isna(sx): return np.nan
+    min_dist = np.inf
+    for i in range(N_PLAYERS):
+        pid, tid = frame[f"player_{i}_id"], frame[f"player_{i}_teamid"]
+        if pd.isna(pid) or float(pid) == shooter_id: continue
+        if pd.isna(tid) or float(tid) == float(team): continue
+        px, py = frame[f"player_{i}_x"], frame[f"player_{i}_y"]
+        if pd.isna(px) or pd.isna(py): continue
+        d = np.sqrt((sx-px)**2 + (sy-py)**2)
+        if d < min_dist: min_dist = d
+    return min_dist if np.isfinite(min_dist) else np.nan
+
+dists = []
+for _, row in clean.iterrows():
+    key, sid = row["_key"], float(row["player_id"])
+    dists.append(nearest_defender_dist(event_groups[key], sid)
+                 if key in event_groups else np.nan)
+clean["nearest_defender_dist"] = dists
+clean[["game_id","event_id","player_id","made",
+       "left_right","depth","angle","nearest_defender_dist",
+       "left_right_ols","depth_ols","angle_ols"]
+      ].to_csv("threes_factors_4factors.csv", index=False)
+print(f"Saved {len(clean)} rows, {clean['nearest_defender_dist'].notna().sum()} with NDD.")
+```
